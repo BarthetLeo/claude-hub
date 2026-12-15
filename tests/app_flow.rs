@@ -604,6 +604,10 @@ fn tab_bar_is_hidden_sessions_are_listed_on_the_left() {
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     assert!(app.tab_bars_hidden(), "plus de barre d'onglets en haut");
+    // Le nom de la session n'est peint qu'une fois : dans la barre latérale, pas dans un onglet.
+    let painted = frame_text(&ctx, &mut app, vec![]);
+    let name = app.session_name(app.session_ids()[0]);
+    assert_eq!(painted.matches(name.as_str()).count(), 1, "{painted}");
 }
 
 #[test]
@@ -996,4 +1000,33 @@ fn transfer_refuses_a_transcript_outside_the_account() {
     assert!(last.contains("invalide"), "{last}");
     assert!(!root.join("accounts").join("pro").join("projects").exists(), "rien n'a été copié");
     app.shutdown();
+}
+
+#[test]
+fn session_launched_from_dialog_gets_keyboard_focus() {
+    let ctx = egui::Context::default();
+    let root = tempdir();
+    std::fs::write(root.join("config.toml"), "[[accounts]]\nid = \"pro\"\nname = \"Pro\"\ncolor = \"Blue\"\n").unwrap();
+    let mut app = HubApp::with_root(&ctx, root);
+    app.set_program_override(PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    app.set_auth_check(|_dir| Some(true));
+    app.open_shell();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    frame(&ctx, &mut app, vec![key(Key::N, Modifiers::CTRL)]);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.dialog_open());
+    let dir = std::env::temp_dir().display().to_string();
+    // Le focus est sur « Compte » : Tab passe au champ « Dossier ».
+    frame(&ctx, &mut app, vec![key(Key::Tab, Modifiers::NONE)]);
+    frame(&ctx, &mut app, vec![Event::Text(dir)]);
+    frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+    for _ in 0..40 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(!app.dialog_open());
+    assert_eq!(app.session_count(), 2);
+    assert_eq!(app.active_index(), Some(1), "la nouvelle session doit être affichée");
+    assert!(app.terminal_has_focus(), "la nouvelle session doit avoir le clavier");
 }

@@ -124,11 +124,101 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// Bouton de souris tel que codé dans les rapports xterm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+/// Ce qui arrive au bouton.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAction {
+    Press,
+    Release,
+    /// Déplacement, bouton enfoncé (`None` : aucun bouton, mode « motion » seul).
+    Motion,
+}
+
+/// Rapport de souris xterm pour la cellule (`col`, `line`), comptées depuis 0.
+/// `sgr` : format `ESC [ < b ; x ; y M/m` ; sinon format X10 (`ESC [ M` + 3 octets),
+/// étendu en UTF-8 si `utf8`. `None` si la position ne peut pas être codée.
+pub fn mouse_report(
+    button: Option<MouseButton>,
+    action: MouseAction,
+    col: usize,
+    line: usize,
+    mods: Modifiers,
+    sgr: bool,
+    utf8: bool,
+) -> Option<Vec<u8>> {
+    let base: u32 = match button {
+        Some(MouseButton::Left) => 0,
+        Some(MouseButton::Middle) => 1,
+        Some(MouseButton::Right) => 2,
+        Some(MouseButton::WheelUp) => 64,
+        Some(MouseButton::WheelDown) => 65,
+        None => 3,
+    };
+    let mut code = base;
+    if action == MouseAction::Motion {
+        code += 32;
+    }
+    code += 4 * u32::from(mods.shift) + 8 * u32::from(mods.alt) + 16 * u32::from(mods.ctrl);
+    let (x, y) = (col + 1, line + 1);
+    if sgr {
+        let end = if action == MouseAction::Release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{code};{x};{y}{end}").into_bytes());
+    }
+    // X10 : le relâchement n'indique pas le bouton.
+    if action == MouseAction::Release {
+        code = 3 + (code & !3);
+    }
+    let mut out = b"\x1b[M".to_vec();
+    let mut push = |v: usize| -> Option<()> {
+        let v = u32::try_from(v).ok()? + 32;
+        if utf8 {
+            let c = char::from_u32(v).filter(|_| v < 2048)?;
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        } else {
+            out.push(u8::try_from(v).ok()?);
+        }
+        Some(())
+    };
+    push(code as usize)?;
+    push(x)?;
+    push(y)?;
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Key, Modifiers as M};
 
+    #[test]
+    fn mouse_reports_sgr() {
+        let r = mouse_report(Some(MouseButton::WheelUp), MouseAction::Press, 4, 9, M::NONE, true, false);
+        assert_eq!(r, Some(b"\x1b[<64;5;10M".to_vec()));
+        let r = mouse_report(Some(MouseButton::Left), MouseAction::Release, 0, 0, M::NONE, true, false);
+        assert_eq!(r, Some(b"\x1b[<0;1;1m".to_vec()));
+        let r = mouse_report(Some(MouseButton::Left), MouseAction::Motion, 1, 1, M::CTRL, true, false);
+        assert_eq!(r, Some(b"\x1b[<48;2;2M".to_vec()));
+    }
+    #[test]
+    fn mouse_reports_x10() {
+        let r = mouse_report(Some(MouseButton::WheelDown), MouseAction::Press, 0, 0, M::NONE, false, false);
+        assert_eq!(r, Some(vec![0x1b, b'[', b'M', 32 + 65, 33, 33]));
+        let r = mouse_report(Some(MouseButton::Right), MouseAction::Release, 2, 3, M::NONE, false, false);
+        assert_eq!(r, Some(vec![0x1b, b'[', b'M', 32 + 3, 35, 36]));
+        // Hors de portée du format X10 sans UTF-8.
+        assert_eq!(mouse_report(Some(MouseButton::Left), MouseAction::Press, 300, 0, M::NONE, false, false), None);
+        assert!(mouse_report(Some(MouseButton::Left), MouseAction::Press, 300, 0, M::NONE, false, true).is_some());
+    }
     #[test]
     fn enter_is_cr() {
         assert_eq!(key_to_bytes(Key::Enter, M::NONE, false), Some(b"\r".to_vec()));

@@ -26,6 +26,24 @@ fn bar_detail(ins: &Insights, cwd: &std::path::Path) -> String {
     parts.join(" · ")
 }
 
+/// Hauteur du bandeau au-dessus du terminal d'une session Claude (px).
+const DIFF_STRIP: f32 = 24.0;
+
+/// Le panneau diff de Claude Code est ouvert : « /diff to close » dans le haut de l'écran.
+fn diff_panel_open(terminal: &crate::terminal::Terminal) -> bool {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line};
+    let term = terminal.term().lock();
+    let grid = term.grid();
+    let lines = grid.screen_lines().min(4);
+    let cols = grid.columns();
+    (0..lines).any(|l| {
+        let row = &grid[Line(l as i32)];
+        let text: String = (0..cols).map(|c| row[Column(c)].c).collect();
+        text.contains("/diff to close")
+    })
+}
+
 /// Onglet suivant / précédent dans `order` (boucle), à partir de `current`.
 pub fn cycle_tab(order: &[SessionId], current: Option<SessionId>, forward: bool) -> Option<SessionId> {
     if order.is_empty() {
@@ -91,7 +109,31 @@ impl TabViewer for HubTabViewer<'_> {
             let h = bar_top - full.top();
             (full.top() + (h * 0.55).max(160.0)).min(bar_top)
         };
-        let term_rect = Rect::from_min_max(full.min, egui::pos2(full.right(), term_bottom));
+        // Session Claude : bandeau au-dessus du terminal, bouton du panneau diff sur la moitié droite.
+        let claude = session.account_id.is_some();
+        let term_top = if claude { (full.top() + DIFF_STRIP).min(term_bottom) } else { full.top() };
+        if claude {
+            let strip = Rect::from_min_max(full.min, egui::pos2(full.right(), term_top));
+            ui.painter().rect_filled(strip, 0.0, palette.panel);
+            let open = diff_panel_open(&session.terminal);
+            let label = if open { "Masquer les modifications (/diff)" } else { "Afficher les modifications (/diff)" };
+            let running = session.terminal.state() == crate::terminal::ProcState::Running;
+            let w = 230.0_f32.min(strip.width() / 2.0 - 8.0).max(40.0);
+            let center = egui::pos2(strip.center().x + strip.width() / 4.0, strip.center().y);
+            let rect = Rect::from_center_size(center, egui::vec2(w, strip.height() - 4.0));
+            let clicked = ui
+                .add_enabled_ui(running, |ui| {
+                    ui.put(rect, egui::Button::new(egui::RichText::new(label).size(11.5)))
+                        .on_hover_text("Ouvre ou ferme le panneau des fichiers modifiés de Claude Code (commande /diff).\nLargeur : Ctrl+X puis ← / →.\nÀ utiliser prompt vide : « /diff » s'ajoute au texte en cours.")
+                })
+                .inner
+                .clicked();
+            if clicked {
+                session.terminal.write(&b"/diff\r"[..]);
+                ui.memory_mut(|m| m.request_focus(Id::unique(("terminal", tab.0))));
+            }
+        }
+        let term_rect = Rect::from_min_max(egui::pos2(full.left(), term_top), egui::pos2(full.right(), term_bottom));
         let bar_rect = Rect::from_min_max(egui::pos2(full.left(), bar_top), full.max);
         ui.scope_builder(UiBuilder::new().max_rect(term_rect), |ui| {
             TerminalView::new(&mut session.terminal, palette, color)
@@ -175,5 +217,33 @@ mod tests {
         assert_eq!(cycle_tab(&o, Some(SessionId(1)), false), Some(SessionId(3)));
         assert_eq!(cycle_tab(&o, None, true), Some(SessionId(1)));
         assert_eq!(cycle_tab(&[], None, true), None);
+    }
+
+    #[test]
+    fn detects_open_diff_panel_at_top_of_screen() {
+        use crate::terminal::{GridSize, SpawnSpec, Terminal};
+        let spawn = |text: &str| {
+            let spec = SpawnSpec {
+                program: std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+                args: vec!["/k".into(), format!("cls & echo {text}")],
+                cwd: std::env::temp_dir(),
+                env: std::collections::HashMap::new(),
+            };
+            Terminal::spawn(&spec, GridSize { cols: 80, lines: 24, cell_w: 8, cell_h: 16 }, || {}).unwrap()
+        };
+        let wait = |t: &Terminal| {
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_secs(5) {
+                if diff_panel_open(t) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            false
+        };
+        assert!(wait(&spawn("1 file changed    /diff to close")));
+        let closed = spawn("rien a voir");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert!(!diff_panel_open(&closed));
     }
 }

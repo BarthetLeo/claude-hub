@@ -108,6 +108,8 @@ pub struct HubApp {
     program_override: Option<PathBuf>,
     modal_was_open: bool,
     refocus: u8,
+    /// Le focus tenait déjà au début de la frame précédente.
+    refocus_held: bool,
     watcher: Watcher,
     git: GitPoller,
     /// Sous-agent affiché dans le panneau contexte.
@@ -180,6 +182,7 @@ impl HubApp {
             program_override: None,
             modal_was_open: false,
             refocus: 0,
+            refocus_held: false,
             watcher,
             git: {
                 let c = ctx.clone();
@@ -424,6 +427,7 @@ impl HubApp {
         let c = self.ctx.clone();
         self.diff_window = Some(DiffWindow::new(s.name.clone(), cwd, move || c.request_repaint()));
         self.refocus = 0;
+        self.refocus_held = false;
         self.modal_was_open = false;
     }
 
@@ -459,6 +463,7 @@ impl HubApp {
             self.config_window = Some(ConfigWindow::new(&a.name, a.config_dir(&self.root)));
             // La fenêtre prend le clavier : pas de retour automatique au terminal.
             self.refocus = 0;
+            self.refocus_held = false;
             self.modal_was_open = false;
         }
     }
@@ -661,6 +666,7 @@ impl HubApp {
         .map_err(|e| e.to_string());
         self.login = Some(LoginWindow::new(account.id.clone(), account.name.clone(), term));
         self.refocus = 0;
+        self.refocus_held = false;
         self.modal_was_open = false;
         self.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("login-term", account.id.as_str()))));
     }
@@ -1278,9 +1284,17 @@ impl HubApp {
         if self.refocus > 0 {
             // Le modal disparaît en fondu sur quelques frames et bloque le terminal
             // pendant ce temps : on redemande le focus jusqu'à ce qu'il tienne.
+            // Le focus peut sembler acquis en début de frame puis être perdu pendant
+            // celle-ci (modal pas encore retiré) : on attend deux frames de suite.
             if self.terminal_has_focus() {
-                self.refocus = 0;
+                if std::mem::replace(&mut self.refocus_held, true) {
+                    self.refocus = 0;
+                    self.refocus_held = false;
+                } else {
+                    ctx.request_repaint();
+                }
             } else if let Some(id) = self.active_tab() {
+                self.refocus_held = false;
                 self.refocus -= 1;
                 self.focus_tab(id);
                 ctx.request_repaint();
@@ -1358,7 +1372,10 @@ impl HubApp {
             };
             DockArea::new(&mut self.dock)
                 .style(style)
-                .show_add_buttons(true)
+                // Sans `hidable_tab_bars`, egui_dock ignore `tab_bar_hidden` et affiche la barre.
+                .hidable_tab_bars(true)
+                .tab_context_menus(false)
+                .show_add_buttons(false)
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, &mut viewer);
             if let Some(id) = transfer_request {
@@ -1418,6 +1435,7 @@ impl HubApp {
         if self.modal_was_open && !modal_open {
             // Appliqué à la frame suivante : pendant celle-ci, le modal capte encore la saisie.
             self.refocus = REFOCUS_FRAMES;
+            self.refocus_held = false;
             ctx.request_repaint();
         }
         self.modal_was_open = modal_open;

@@ -12,7 +12,7 @@ use egui::{
 
 use super::colors::to_color32;
 use super::font::{TERM_LINE_HEIGHT, term_font_id};
-use super::input::event_to_bytes;
+use super::input::{MouseAction, MouseButton, event_to_bytes, mouse_report};
 use super::{GridSize, Terminal};
 use crate::attach::references;
 use crate::theme::Palette;
@@ -153,7 +153,27 @@ impl<'a> TerminalView<'a> {
     }
 
     fn handle_mouse(&self, ui: &Ui, response: &Response, text_rect: Rect, cell: Vec2, id: Id) {
-        // Molette : défilement de l'historique (ou flèches en écran alternatif).
+        let mode = *self.term.term().lock().mode();
+        let mods = ui.input(|i| i.modifiers);
+        // L'application (Claude Code plein écran) suit la souris ; Maj force la sélection locale.
+        let reporting = mode.intersects(TermMode::MOUSE_MODE) && !mods.shift;
+        let size = self.term.grid_size();
+        let cell_at = |pos: Pos2| {
+            let rel = pos - text_rect.min;
+            let col = ((rel.x / cell.x).max(0.0).floor() as usize).min(usize::from(size.cols) - 1);
+            let line = ((rel.y / cell.y).max(0.0).floor() as usize).min(usize::from(size.lines) - 1);
+            (col, line)
+        };
+        let report = |button: Option<MouseButton>, action: MouseAction, pos: Pos2| {
+            let (col, line) = cell_at(pos);
+            let sgr = mode.contains(TermMode::SGR_MOUSE);
+            let utf8 = mode.contains(TermMode::UTF8_MOUSE);
+            if let Some(bytes) = mouse_report(button, action, col, line, mods, sgr, utf8) {
+                self.term.write(bytes);
+            }
+        };
+
+        // Molette : rapportée à l'application, sinon flèches (écran alternatif), sinon historique.
         if response.hovered() {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             if dy != 0.0 {
@@ -162,10 +182,13 @@ impl<'a> TerminalView<'a> {
                 let lines = acc.trunc() as i32;
                 ui.data_mut(|d| d.insert_temp(acc_id, acc - lines as f32));
                 if lines != 0 {
-                    let mut term = self.term.term().lock();
-                    let mode = *term.mode();
-                    if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
-                        drop(term);
+                    let pointer = ui.input(|i| i.pointer.latest_pos()).unwrap_or(text_rect.min);
+                    if reporting {
+                        let button = if lines > 0 { MouseButton::WheelUp } else { MouseButton::WheelDown };
+                        for _ in 0..lines.unsigned_abs() {
+                            report(Some(button), MouseAction::Press, pointer);
+                        }
+                    } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
                         let seq: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
                             (true, true) => b"\x1bOA",
                             (true, false) => b"\x1b[A",
@@ -174,17 +197,21 @@ impl<'a> TerminalView<'a> {
                         };
                         self.term.write(seq.repeat(lines.unsigned_abs() as usize));
                     } else {
-                        term.scroll_display(Scroll::Delta(lines));
+                        self.term.term().lock().scroll_display(Scroll::Delta(lines));
                     }
                 }
             }
+        }
+
+        if reporting {
+            self.report_buttons(ui, response, text_rect, mode, id, &cell_at, &report);
+            return;
         }
 
         // Sélection à la souris.
         let Some(pos) = response.interact_pointer_pos() else { return };
         let mut term = self.term.term().lock();
         let offset = term.grid().display_offset();
-        let size = self.term.grid_size();
         let (point, side) = pixel_to_point(pos, text_rect, cell, offset, size);
         if response.drag_started() {
             term.selection = Some(Selection::new(SelectionType::Simple, point, side));
@@ -195,6 +222,58 @@ impl<'a> TerminalView<'a> {
         } else if response.clicked() {
             term.selection = None;
         }
+    }
+
+    /// Clics, relâchements et déplacements rapportés à l'application.
+    #[allow(clippy::too_many_arguments)]
+    fn report_buttons(
+        &self,
+        ui: &Ui,
+        response: &Response,
+        text_rect: Rect,
+        mode: TermMode,
+        id: Id,
+        cell_at: &dyn Fn(Pos2) -> (usize, usize),
+        report: &dyn Fn(Option<MouseButton>, MouseAction, Pos2),
+    ) {
+        let held_id = id.with("mouse_held");
+        let last_id = id.with("mouse_cell");
+        let mut held: Option<MouseButton> = ui.data(|d| d.get_temp(held_id)).flatten();
+        let events = ui.input(|i| i.events.clone());
+        for event in &events {
+            match event {
+                Event::PointerButton { pos, button, pressed, .. } => {
+                    let b = match button {
+                        egui::PointerButton::Primary => MouseButton::Left,
+                        egui::PointerButton::Middle => MouseButton::Middle,
+                        egui::PointerButton::Secondary => MouseButton::Right,
+                        _ => continue,
+                    };
+                    if *pressed && response.contains_pointer() && text_rect.contains(*pos) {
+                        held = Some(b);
+                        report(Some(b), MouseAction::Press, *pos);
+                        ui.data_mut(|d| d.insert_temp(last_id, cell_at(*pos)));
+                    } else if !*pressed && held == Some(b) {
+                        held = None;
+                        report(Some(b), MouseAction::Release, *pos);
+                    }
+                }
+                Event::PointerMoved(pos) => {
+                    let wants_motion = match held {
+                        Some(_) => mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+                        None => mode.contains(TermMode::MOUSE_MOTION) && text_rect.contains(*pos),
+                    };
+                    let cell = cell_at(*pos);
+                    let changed = ui.data(|d| d.get_temp::<(usize, usize)>(last_id)) != Some(cell);
+                    if wants_motion && changed {
+                        ui.data_mut(|d| d.insert_temp(last_id, cell));
+                        report(held, MouseAction::Motion, *pos);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(held_id, held));
     }
 
     fn paint(&self, ui: &Ui, rect: Rect, text_rect: Rect, cell: Vec2, focused: bool) {

@@ -147,3 +147,32 @@ fn dropped_file_is_inserted_as_reference_without_enter() {
     let painted = wait_frames(&ctx, &mut t, "notes.md");
     assert!(painted.contains(r#"@"C:\dossier"#) || painted.contains("@\"C:"), "{painted}");
 }
+
+/// Molette sur le terminal (une frame).
+fn wheel(ctx: &egui::Context, term: &mut Terminal, dy: f32) {
+    let ev = vec![
+        Event::PointerMoved(Pos2::new(200.0, 200.0)),
+        Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, dy), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel },
+    ];
+    frame(ctx, term, ev);
+    for _ in 0..30 {
+        frame(ctx, term, vec![Event::PointerMoved(Pos2::new(200.0, 200.0))]);
+    }
+}
+
+#[test]
+fn wheel_goes_to_the_application_when_it_tracks_the_mouse() {
+    use alacritty_terminal::vte::ansi::{Handler, NamedPrivateMode, PrivateMode};
+    let ctx = ctx();
+    let mut t = spawn(&["/k", "for /l %i in (1,1,80) do @echo ligne-%i"]);
+    wait_frames(&ctx, &mut t, "ligne-80");
+    wheel(&ctx, &mut t, 3.0);
+    let offset = t.term().lock().grid().display_offset();
+    assert!(offset > 0, "sans suivi de la souris, la molette fait défiler l'historique");
+
+    t.term().lock().scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+    t.term().lock().set_private_mode(PrivateMode::Named(NamedPrivateMode::ReportMouseClicks));
+    t.term().lock().set_private_mode(PrivateMode::Named(NamedPrivateMode::SgrMouse));
+    wheel(&ctx, &mut t, 3.0);
+    assert_eq!(t.term().lock().grid().display_offset(), 0, "la molette doit être envoyée à l'application");
+}
