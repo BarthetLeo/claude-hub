@@ -28,6 +28,8 @@ Application de bureau Windows, **100 % Rust natif** (egui, sans navigateur inté
 - Glisser-déposer de fichiers sur un terminal (insère `@chemin`), bouton « Joindre », collage d'image (Alt+V transmis à Claude Code).
 - Diff des modifications de la session (Ctrl+Maj+D), envoi d'un même prompt à plusieurs sessions (Ctrl+Maj+Entrée), palette de commandes (Ctrl+K).
 - Configuration par compte : `CLAUDE.md`, `settings.json`, permissions, agents, serveurs MCP (via `claude mcp`), **plugins et skills** (activer / désactiver).
+- Bouton « Afficher / Masquer les modifications (/diff) » au-dessus du terminal : ouvre ou ferme le panneau des fichiers modifiés de Claude Code (largeur : Ctrl+X puis ← / →).
+- Souris transmise à Claude Code en plein écran (molette, clics) ; **Maj + glisser** pour sélectionner du texte.
 - Thème sombre et clair ; écran divisible (Ctrl+\\).
 
 ## Prérequis
