@@ -945,6 +945,33 @@ fn open_sessions_are_restored_and_resumed_after_restart() {
     app.shutdown();
 }
 
+/// Extinction du PC : Windows tue `claude` avant la fenêtre de l'app.
+#[test]
+fn sessions_killed_before_the_app_closes_are_still_remembered() {
+    use claude_hub::ui::shapes::SessionIcon;
+    let ctx = egui::Context::default();
+    let root = tempdir();
+    std::fs::write(root.join("config.toml"), "[[accounts]]\nid = \"pro\"\nname = \"Pro\"\ncolor = \"Blue\"\n").unwrap();
+    let mut app = HubApp::with_root(&ctx, root.clone());
+    app.set_program_override(PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    app.set_auth_check(|_dir| Some(true));
+    app.launch_session("pro", tempdir(), "api".into()).unwrap();
+    app.launch_session("pro", tempdir(), "web".into()).unwrap();
+    frame(&ctx, &mut app, vec![]);
+    let ids = app.session_ids();
+    app.send_to(&ids[..1], "exit");
+    let start = std::time::Instant::now();
+    while app.session_icon(0) != Some(SessionIcon::Stopped) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "la session ne s'est pas arrêtée");
+        frame(&ctx, &mut app, vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    frame(&ctx, &mut app, vec![]);
+    app.on_quit();
+    let cfg = std::fs::read_to_string(root.join("config.toml")).unwrap();
+    assert!(cfg.contains("\"api\"") && cfg.contains("\"web\""), "{cfg}");
+}
+
 #[test]
 fn restoring_can_be_disabled() {
     let ctx = egui::Context::default();

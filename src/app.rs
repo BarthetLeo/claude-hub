@@ -717,8 +717,8 @@ impl HubApp {
     fn snapshot_sessions(&self) -> Vec<crate::config::SavedSession> {
         self.sessions
             .iter()
-            // Une session arrêtée (/exit, plantage) n'est pas rouverte.
-            .filter(|s| s.is_running())
+            // Onglet encore ouvert = mémorisé, même arrêté : à l'extinction du PC, Windows tue
+            // `claude` avant l'app. Seule la fermeture de l'onglet fait oublier la session.
             .filter_map(|s| {
                 let account_id = s.account_id.clone()?;
                 let ins = s.insights();
