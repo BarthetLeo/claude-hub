@@ -35,6 +35,9 @@ pub struct AppConfig {
     pub restore_sessions: bool,
     /// Sessions ouvertes (mémoire entre deux lancements).
     pub open_sessions: Vec<SavedSession>,
+    /// Noms donnés aux conversations (identifiant de session Claude Code → nom),
+    /// repris quand la conversation est rouverte depuis l'historique.
+    pub session_names: std::collections::BTreeMap<String, String>,
 }
 
 /// Une session ouverte, mémorisée pour être rouverte au prochain lancement.
@@ -48,6 +51,9 @@ pub struct SavedSession {
     pub claude_session_id: Option<String>,
     #[serde(default)]
     pub transcript: Option<PathBuf>,
+    /// Nom choisi par l'utilisateur (et non le nom par défaut).
+    #[serde(default)]
+    pub renamed: bool,
 }
 
 impl SavedSession {
@@ -72,6 +78,7 @@ impl Default for AppConfig {
             usage: std::collections::BTreeMap::new(),
             restore_sessions: true,
             open_sessions: Vec::new(),
+            session_names: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -142,6 +149,36 @@ mod tests {
         std::fs::write(root.join("config.toml"), "pas du toml [[").unwrap();
         assert!(AppConfig::load(&root).accounts.is_empty());
         assert!(root.join("config.toml.bak").exists());
+    }
+
+    #[test]
+    fn session_names_and_renamed_sessions_survive_a_restart() {
+        let root = tempdir();
+        let mut c = AppConfig::default();
+        c.session_names.insert("abc-123".into(), "Refonte UI".into());
+        c.open_sessions.push(SavedSession {
+            name: "Refonte UI".into(),
+            account_id: "pro".into(),
+            cwd: root.clone(),
+            claude_session_id: Some("abc-123".into()),
+            transcript: None,
+            renamed: true,
+        });
+        c.save(&root).unwrap();
+        let back = AppConfig::load(&root);
+        assert_eq!(back.session_names, c.session_names);
+        assert_eq!(back.open_sessions, c.open_sessions);
+    }
+
+    #[test]
+    fn old_config_without_rename_fields_still_loads() {
+        let root = tempdir();
+        let old = "[[open_sessions]]\nname = \"claude\"\naccount_id = \"pro\"\ncwd = 'C:\\\\x'\n";
+        std::fs::write(root.join("config.toml"), old).unwrap();
+        let c = AppConfig::load(&root);
+        assert_eq!(c.open_sessions.len(), 1);
+        assert!(!c.open_sessions[0].renamed);
+        assert!(c.session_names.is_empty());
     }
 
     #[test]

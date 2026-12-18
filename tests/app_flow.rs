@@ -1057,3 +1057,97 @@ fn session_launched_from_dialog_gets_keyboard_focus() {
     assert_eq!(app.active_index(), Some(1), "la nouvelle session doit être affichée");
     assert!(app.terminal_has_focus(), "la nouvelle session doit avoir le clavier");
 }
+
+/// Centre du premier texte peint égal à `needle`.
+fn text_pos(ctx: &egui::Context, app: &mut HubApp, needle: &str) -> Option<Pos2> {
+    fn find(shape: &egui::epaint::Shape, needle: &str) -> Option<Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == needle => Some(t.pos + t.galley.size() / 2.0),
+            egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find(s, needle)),
+            _ => None,
+        }
+    }
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 700.0))),
+        focused: true,
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| app.show(ui));
+    out.textures_delta.clear();
+    out.shapes.iter().find_map(|s| find(&s.shape, needle))
+}
+
+fn click(pos: Pos2) -> Vec<Event> {
+    let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    vec![Event::PointerMoved(pos), button(true), button(false)]
+}
+
+#[test]
+fn session_renamed_from_the_top_strip_keeps_its_name_after_restart() {
+    use claude_hub::bridge::watch::RunFiles;
+    use std::io::Write;
+    let ctx = egui::Context::default();
+    let root = tempdir();
+    std::fs::write(root.join("config.toml"), "[[accounts]]\nid = \"pro\"\nname = \"Pro\"\ncolor = \"Blue\"\n").unwrap();
+    {
+        let mut app = HubApp::with_root(&ctx, root.clone());
+        app.set_program_override(PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        app.set_auth_check(|_dir| Some(true));
+        app.launch_session("pro", tempdir(), "api".into()).unwrap();
+        frame(&ctx, &mut app, vec![]);
+        // Bouton « Renommer » du bandeau, en haut de la zone de la session.
+        let pos = text_pos(&ctx, &mut app, "Renommer").expect("bouton Renommer affiché");
+        assert!(pos.y < 80.0, "le bouton doit être en haut : {pos:?}");
+        frame(&ctx, &mut app, click(pos));
+        frame(&ctx, &mut app, vec![]);
+        // Le nom est déjà sélectionné : la saisie le remplace.
+        frame(&ctx, &mut app, vec![Event::Text("Refonte UI".into())]);
+        frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        frame(&ctx, &mut app, vec![]);
+        let id = app.session_ids()[0];
+        assert_eq!(app.session_name(id), "Refonte UI");
+        assert!(app.saved_sessions()[0].renamed);
+        // Échap annule un renommage.
+        let pos = text_pos(&ctx, &mut app, "Renommer").unwrap();
+        frame(&ctx, &mut app, click(pos));
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![Event::Text(" bis".into()), key(Key::Escape, Modifiers::NONE)]);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.session_name(id), "Refonte UI");
+        // La conversation démarre : le nom lui est associé (reprise depuis l'historique).
+        let run = RunFiles::for_session(&root, std::process::id(), 1);
+        let ev = serde_json::json!({"hook_event_name":"SessionStart","session_id":"conv-77"});
+        std::fs::OpenOptions::new().create(true).append(true).open(&run.events).unwrap().write_all(format!("{ev}\n").as_bytes()).unwrap();
+        let start = std::time::Instant::now();
+        while app.session_names().get("conv-77").is_none() && start.elapsed() < std::time::Duration::from_secs(5) {
+            frame(&ctx, &mut app, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(app.session_names().get("conv-77").map(String::as_str), Some("Refonte UI"));
+        app.on_quit();
+    }
+    let mut app = HubApp::with_root(&ctx, root);
+    app.set_program_override(PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    app.set_auth_check(|_dir| Some(true));
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![]);
+    let id = app.session_ids()[0];
+    assert_eq!(app.session_name(id), "Refonte UI");
+    assert!(app.saved_sessions()[0].renamed);
+    app.shutdown();
+}
+
+#[test]
+fn renaming_to_blank_keeps_the_old_name() {
+    let ctx = egui::Context::default();
+    let root = tempdir();
+    std::fs::write(root.join("config.toml"), "[[accounts]]\nid = \"pro\"\nname = \"Pro\"\ncolor = \"Blue\"\n").unwrap();
+    let mut app = HubApp::with_root(&ctx, root);
+    app.set_program_override(PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    app.set_auth_check(|_dir| Some(true));
+    app.launch_session("pro", std::env::temp_dir(), "api".into()).unwrap();
+    let id = app.session_ids()[0];
+    assert!(!app.rename_session(id, "   "));
+    assert_eq!(app.session_name(id), "api");
+    app.shutdown();
+}

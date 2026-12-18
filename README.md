@@ -15,6 +15,7 @@ Application de bureau Windows, **100 % Rust natif** (egui, sans navigateur inté
 - Sessions listées dans la barre latérale, groupées par compte : « + » à côté d'un compte pour lancer une session dessus, ✕ ou clic droit pour la fermer.
 - Options de lancement : modèle, effort, mode de permission, prompt de départ, worktree git isolé (`--worktree`). Presets réutilisables.
 - **Mémoire des sessions** : les sessions ouvertes sont rouvertes au démarrage, et chaque conversation reprend là où elle en était (`--resume`).
+- **Renommer une session** : bouton « Renommer » (ou double-clic sur le nom) dans le bandeau en haut de la session ; Entrée valide, Échap annule. Le nom est gardé au redémarrage, et aussi quand la conversation est reprise depuis l'historique.
 - **Historique** (Ctrl+Maj+H) : recherche dans toutes les conversations passées de tous les comptes, puis reprise.
 - **Changer de compte** : une conversation peut être reprise sur un autre de vos comptes, toujours à votre demande (rien n'est automatique).
 

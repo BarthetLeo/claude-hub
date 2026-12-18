@@ -44,6 +44,77 @@ fn diff_panel_open(terminal: &crate::terminal::Terminal) -> bool {
     })
 }
 
+/// Nom de la session dans le bandeau du haut : texte + bouton « Renommer », ou champ de saisie
+/// pendant le renommage (Entrée ou clic ailleurs : valider ; Échap : annuler).
+/// Renvoie le nom saisi quand il est validé.
+fn name_strip(
+    ui: &mut Ui,
+    rect: Rect,
+    tab: SessionId,
+    name: &str,
+    renaming: &mut Option<(SessionId, String)>,
+    palette: &Palette,
+) -> Option<String> {
+    let edit_id = Id::unique(("rename", tab.0));
+    match renaming {
+        Some((id, text)) if *id == tab => {
+            let edit = egui::TextEdit::singleline(text)
+                .id(edit_id)
+                .char_limit(crate::session::NAME_MAX)
+                .font(egui::FontId::proportional(12.5))
+                .hint_text("Nom de la session");
+            let resp = ui.put(rect, edit);
+            if ui.memory(|m| m.focused().is_none()) && !resp.lost_focus() {
+                resp.request_focus();
+            }
+            let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let clicked_away = ui.input(|i| i.pointer.any_click()) && !resp.hovered();
+            if resp.lost_focus() || clicked_away {
+                let text = std::mem::take(text);
+                *renaming = None;
+                if escape {
+                    ui.memory_mut(|m| m.request_focus(Id::unique(("terminal", tab.0))));
+                    return None;
+                }
+                return Some(text);
+            }
+            None
+        }
+        _ => {
+            let button_w = 74.0_f32.min(rect.width());
+            let font = egui::FontId::proportional(12.5);
+            let text_w = ui.fonts_mut(|f| f.layout_no_wrap(name.to_owned(), font.clone(), palette.text).size().x);
+            let label_w = text_w.min((rect.width() - button_w - 8.0).max(0.0)) + 2.0;
+            let row = ui.scope_builder(UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let label = ui
+                    .add_sized(
+                        [label_w, rect.height()],
+                        egui::Label::new(egui::RichText::new(name).strong().font(font).color(palette.text))
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text("Double-clic pour renommer");
+                let button = ui
+                    .add_sized([button_w, rect.height()], egui::Button::new(egui::RichText::new("Renommer").size(11.5)))
+                    .on_hover_text("Renommer cette session (le nom est gardé, même après redémarrage)");
+                (label, button)
+            });
+            let (label, button) = row.inner;
+            if button.clicked() || label.double_clicked() {
+                *renaming = Some((tab, name.to_owned()));
+                // Nom entièrement sélectionné : la saisie le remplace directement.
+                let mut state = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(name)));
+                state.store(ui.ctx(), edit_id);
+                ui.memory_mut(|m| m.request_focus(edit_id));
+                ui.ctx().request_repaint();
+            }
+            None
+        }
+    }
+}
+
 /// Onglet suivant / précédent dans `order` (boucle), à partir de `current`.
 pub fn cycle_tab(order: &[SessionId], current: Option<SessionId>, forward: bool) -> Option<SessionId> {
     if order.is_empty() {
@@ -75,6 +146,8 @@ pub struct HubTabViewer<'a> {
     pub several_accounts: bool,
     /// Lecteurs de transcript des sous-agents (par session, par agent).
     pub agent_readers: &'a mut HashMap<SessionId, HashMap<String, crate::transcript::StepReader>>,
+    /// Renommage en cours (session, texte saisi).
+    pub renaming: &'a mut Option<(SessionId, String)>,
 }
 
 impl HubTabViewer<'_> {
@@ -109,12 +182,24 @@ impl TabViewer for HubTabViewer<'_> {
             let h = bar_top - full.top();
             (full.top() + (h * 0.55).max(160.0)).min(bar_top)
         };
-        // Session Claude : bandeau au-dessus du terminal, bouton du panneau diff sur la moitié droite.
+        // Bandeau au-dessus du terminal : nom (renommable) à gauche ; pour une session Claude,
+        // bouton du panneau diff sur la moitié droite.
         let claude = session.account_id.is_some();
-        let term_top = if claude { (full.top() + DIFF_STRIP).min(term_bottom) } else { full.top() };
+        let term_top = (full.top() + DIFF_STRIP).min(term_bottom);
+        let strip = Rect::from_min_max(full.min, egui::pos2(full.right(), term_top));
+        ui.painter().rect_filled(strip, 0.0, palette.panel);
+        let name_right = if claude { strip.center().x - 8.0 } else { strip.right() - 8.0 };
+        let name_rect = Rect::from_min_max(egui::pos2(strip.left() + 8.0, strip.top() + 2.0), egui::pos2(name_right, strip.bottom() - 2.0));
+        if let Some(new_name) = name_strip(ui, name_rect, *tab, &session.name, self.renaming, palette) {
+            let id = *tab;
+            if let Some(name) = crate::session::normalize_name(&new_name) {
+                session.name = name;
+                session.renamed = true;
+            }
+            ui.memory_mut(|m| m.request_focus(Id::unique(("terminal", id.0))));
+            ui.ctx().request_repaint();
+        }
         if claude {
-            let strip = Rect::from_min_max(full.min, egui::pos2(full.right(), term_top));
-            ui.painter().rect_filled(strip, 0.0, palette.panel);
             let open = diff_panel_open(&session.terminal);
             let label = if open { "Masquer les modifications (/diff)" } else { "Afficher les modifications (/diff)" };
             let running = session.terminal.state() == crate::terminal::ProcState::Running;

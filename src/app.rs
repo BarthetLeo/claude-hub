@@ -134,6 +134,8 @@ pub struct HubApp {
     restored: bool,
     /// Conversation reprise au démarrage, en attendant que Claude Code la confirme.
     resumed_from: HashMap<SessionId, (Option<String>, Option<PathBuf>)>,
+    /// Renommage en cours dans le bandeau du haut : session et texte saisi.
+    renaming: Option<(SessionId, String)>,
     /// Arguments `claude` de chaque lancement (tests, diagnostic).
     launch_log: Vec<Vec<String>>,
     /// Cache de l'historique (titres des transcripts déjà lus).
@@ -195,6 +197,7 @@ impl HubApp {
             history_cache: std::sync::Arc::default(),
             restored: false,
             resumed_from: HashMap::new(),
+            renaming: None,
             launch_log: Vec::new(),
             diff_window: None,
             config_window: None,
@@ -309,8 +312,17 @@ impl HubApp {
             .ok_or("Compte introuvable")?;
         let cwd = entry.cwd.clone().filter(|p| p.is_dir()).ok_or("Le dossier d'origine n'existe plus")?;
         let options = LaunchOptions { resume: Some(entry.session_id.clone()), ..Default::default() };
-        let name: String = entry.title.chars().take(30).collect();
-        self.launch_claude(&account, cwd, name, &options).map_err(|e| e.to_string())
+        // Nom donné par l'utilisateur à cette conversation, sinon début du titre.
+        let custom = self.cfg.session_names.get(&entry.session_id).cloned();
+        let name = custom.clone().unwrap_or_else(|| entry.title.chars().take(30).collect());
+        let id = self.sessions.peek_next_id();
+        self.launch_claude(&account, cwd, name, &options).map_err(|e| e.to_string())?;
+        if custom.is_some()
+            && let Some(s) = self.sessions.get_mut(id)
+        {
+            s.renamed = true;
+        }
+        Ok(())
     }
 
     /// Colle `text` puis Entrée dans chaque session (les sessions arrêtées sont ignorées).
@@ -729,6 +741,7 @@ impl HubApp {
                     cwd: s.cwd.clone(),
                     claude_session_id: ins.claude_session_id.or(fallback.0),
                     transcript: ins.transcript_path.or(fallback.1),
+                    renamed: s.renamed,
                 })
             })
             .collect()
@@ -737,10 +750,40 @@ impl HubApp {
     /// Met à jour la mémoire des sessions dans config.toml (seulement si elle change).
     fn update_saved_sessions(&mut self) {
         let snap = self.snapshot_sessions();
+        let mut changed = false;
+        // Nom choisi + conversation connue → nom retenu pour cette conversation.
+        for s in snap.iter().filter(|s| s.renamed) {
+            if let Some(cid) = &s.claude_session_id
+                && self.cfg.session_names.get(cid) != Some(&s.name)
+            {
+                self.cfg.session_names.insert(cid.clone(), s.name.clone());
+                changed = true;
+            }
+        }
         if snap != self.cfg.open_sessions {
             self.cfg.open_sessions = snap;
+            changed = true;
+        }
+        if changed {
             self.persist();
         }
+    }
+
+    /// Renomme une session (le nom est enregistré à la frame suivante).
+    pub fn rename_session(&mut self, id: SessionId, name: &str) -> bool {
+        let ok = self.sessions.rename(id, name);
+        if ok {
+            self.update_saved_sessions();
+        }
+        ok
+    }
+
+    pub fn saved_sessions(&self) -> &[crate::config::SavedSession] {
+        &self.cfg.open_sessions
+    }
+
+    pub fn session_names(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.cfg.session_names
     }
 
     /// Rouvre les sessions mémorisées (une fois, au démarrage).
@@ -763,6 +806,9 @@ impl HubApp {
             match self.launch_claude(&account, s.cwd.clone(), s.name.clone(), &options) {
                 Ok(()) => {
                     self.resumed_from.insert(id, (s.claude_session_id.clone(), s.transcript.clone()));
+                    if let Some(x) = self.sessions.get_mut(id) {
+                        x.renamed = s.renamed;
+                    }
                 }
                 Err(e) => errors.push(format!("« {} » : {e}", s.name)),
             }
@@ -1369,6 +1415,7 @@ impl HubApp {
                 agent_readers: &mut self.agent_readers,
                 transfer_request: &mut transfer_request,
                 several_accounts: self.cfg.accounts.len() > 1,
+                renaming: &mut self.renaming,
             };
             DockArea::new(&mut self.dock)
                 .style(style)
